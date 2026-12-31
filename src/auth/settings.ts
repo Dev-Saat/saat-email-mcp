@@ -5,6 +5,8 @@ import { DEFAULT_REDIRECT_URIS } from "./oauth.js";
 
 export interface AuthSettings {
   clientsFile: string;
+  /** Only an individually linked OAuth login may access its same-ID mailbox. */
+  ownerOnly?: boolean;
   oauth?: {
     tokenSecretHex: string;
     stateFile: string;
@@ -19,6 +21,15 @@ export interface AuthSettings {
 
 const flag = (v: string | undefined) => v === "true" || v === "1";
 
+export function ownerOnlyEnabled(env: NodeJS.ProcessEnv): boolean {
+  const value = env.OWN_MAILBOX_ONLY;
+  if (value === undefined) return false;
+  if (!["true", "false", "1", "0"].includes(value)) {
+    throw new Error("OWN_MAILBOX_ONLY must be true or false");
+  }
+  return flag(value);
+}
+
 function secret(env: NodeJS.ProcessEnv, name: string): string | undefined {
   const file = env[`${name}_FILE`];
   if (file) return readFileSync(file, "utf8").trim();
@@ -32,6 +43,7 @@ export function loadAuthSettings(env: NodeJS.ProcessEnv, accountsFile: string): 
     clientsFile: env.CLIENTS_FILE?.trim() || path.join(dir, "clients.json"),
     auditLog: env.AUDIT_LOG?.trim() || undefined,
   };
+  if (ownerOnlyEnabled(env)) s.ownerOnly = true;
   if (flag(env.OAUTH)) {
     const tokenSecretHex = secret(env, "TOKEN_SECRET");
     if (!tokenSecretHex)

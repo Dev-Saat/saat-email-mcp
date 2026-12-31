@@ -6,6 +6,7 @@
  */
 import { copyFile, readFile } from "node:fs/promises";
 import path from "node:path";
+import { ownerOnlyEnabled } from "./auth/settings.js";
 import { generatePassword, hashPassword } from "./auth/password.js";
 import { ClientsStore, type ClientEntry, type ClientsFile } from "./policy/clients-file.js";
 import { PRESETS } from "./policy/capabilities.js";
@@ -127,6 +128,7 @@ async function setLogin(file: string, user: string, hash: string | undefined): P
 }
 
 async function clientsCommand(cmd: string | undefined, args: string[]): Promise<number> {
+  const ownerOnly = ownerOnlyEnabled(process.env);
   const p = paths();
   const store = new ClientsStore(p.clients);
   const doc: ClientsFile = (await store.load()) ?? {
@@ -148,16 +150,22 @@ async function clientsCommand(cmd: string | undefined, args: string[]): Promise<
       if (!id) throw new Error(USAGE);
       if (doc.clients.some((c) => c.id === id)) throw new Error(`Client "${id}" already exists`);
       const type = opt(args, "--for") ?? "generic";
-      const defaults = CLIENT_TYPES[type];
-      if (!defaults)
+      const defaults = ownerOnly ? { auth: "oauth", preset: "full" } : CLIENT_TYPES[type];
+      if (!CLIENT_TYPES[type])
         throw new Error(`Unknown --for ${type}. Use: ${Object.keys(CLIENT_TYPES).join(", ")}`);
       const auth = (opt(args, "--auth") ?? defaults.auth) as "oauth" | "token";
       const preset = (opt(args, "--preset") ?? defaults.preset) as Preset;
       if (!(preset in PRESETS)) throw new Error(`Unknown preset ${preset}`);
-      const accounts = opt(args, "--accounts")
+      const accounts = (opt(args, "--accounts") ?? (ownerOnly ? id : undefined))
         ?.split(",")
         .map((a) => a.trim())
         .filter(Boolean);
+      if (
+        ownerOnly &&
+        (auth !== "oauth" || accounts?.length !== 1 || accounts[0] !== id || id === "legacy")
+      ) {
+        throw new Error("Owner logins require OAuth and exactly one matching mailbox ID");
+      }
       const entry: ClientEntry = {
         id,
         name: opt(args, "--name") ?? id,
@@ -187,6 +195,10 @@ async function clientsCommand(cmd: string | undefined, args: string[]): Promise<
     }
     case "list": {
       if (!doc.clients.length) {
+        if (ownerOnly) {
+          console.log("No client logins configured. Mailbox access is denied.");
+          return 0;
+        }
         console.log(
           `No clients in ${p.clients}. Without clients.json every caller has full access (v0.2.x behavior).`,
         );
