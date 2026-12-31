@@ -3,6 +3,7 @@
  * Desktop, Claude Code, Cursor, VS Code). No network listener and no
  * AUTH_TOKEN; the local user owns the process. Logs go to stderr only.
  */
+import { ownerOnlyEnabled } from "./auth/settings.js";
 import os from "node:os";
 import path from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
@@ -16,6 +17,7 @@ import type { Preset } from "./platform/tenants.js";
 import { buildInfo } from "./version.js";
 
 export async function runStdio(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  if (ownerOnlyEnabled(env)) throw new Error("Own mailbox access requires HTTP with OAuth");
   const accountsFile =
     env.ACCOUNTS_FILE?.trim() || path.join(os.homedir(), ".config", "mcp-mail", "accounts.json");
   const store = new AccountsStore(

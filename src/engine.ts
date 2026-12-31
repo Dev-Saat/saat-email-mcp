@@ -148,6 +148,10 @@ export async function createEngine(o: EngineOptions): Promise<Engine> {
   const authSettings = o.auth ?? {
     clientsFile: path.join(path.dirname(o.accountsFile), "clients.json"),
   };
+  const ownerOnly = authSettings.ownerOnly === true;
+  if (ownerOnly && (!authSettings.oauth || o.platform.multiTenant)) {
+    throw new Error("OWN_MAILBOX_ONLY requires OAUTH=true and MULTI_TENANT=false");
+  }
   const clients = new ClientsStore(authSettings.clientsFile);
   const oauth = authSettings.oauth
     ? new OAuthServer({
@@ -195,6 +199,7 @@ export async function createEngine(o: EngineOptions): Promise<Engine> {
         };
     }
     identity ??= { kind: "token", token };
+    if (ownerOnly && identity.kind !== "oauth") return unauthorized(req, res);
     let resolution;
     try {
       resolution = await clients.resolve(identity);
@@ -206,7 +211,24 @@ export async function createEngine(o: EngineOptions): Promise<Engine> {
       return;
     }
     if ("rejected" in resolution) return unauthorized(req, res);
-    const hasClientsFile = (await clients.load()) !== undefined;
+    // A shared OAuth application ID does not identify the mailbox owner. Require an
+    // explicit, active user mapping even if a legacy/default policy grants access.
+    if (ownerOnly) {
+      const { entry, policy } = resolution;
+      if (
+        identity.kind !== "oauth" ||
+        entry?.status !== "active" ||
+        entry.match?.oauthUser !== identity.user ||
+        entry.match.oauthClientId !== undefined ||
+        entry.id !== identity.user ||
+        !Array.isArray(policy.accounts) ||
+        policy.accounts.length !== 1 ||
+        policy.accounts[0] !== identity.user ||
+        !o.store.ids().includes(identity.user)
+      )
+        return unauthorized(req, res);
+    }
+    const hasClientsFile = ownerOnly || (await clients.load()) !== undefined;
     if (identity.kind === "legacy" && hasClientsFile && !warnedLegacy) {
       warnedLegacy = true;
       log(
@@ -228,6 +250,7 @@ export async function createEngine(o: EngineOptions): Promise<Engine> {
   const singleTenantServer = (authInfo?: AuthInfo): McpServer => {
     const policy = authInfo?.extra?.policy as ClientPolicy | undefined;
     if (!policy || !authInfo?.extra?.guarded) {
+      if (ownerOnly) throw new Error("Missing mailbox owner policy");
       return buildMcpServer(o.version, o.pool, o.store, undefined, { settings: accountSettings });
     }
     const accounts = policy.accounts
@@ -250,6 +273,10 @@ export async function createEngine(o: EngineOptions): Promise<Engine> {
   };
 
   app.get("/health", (_req, res) => {
+    if (ownerOnly) {
+      res.json({ status: "ok" });
+      return;
+    }
     res.json({
       status: "ok",
       server: "claude-mail-mcp",

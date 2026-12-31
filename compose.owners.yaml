@@ -1,0 +1,20 @@
+services:
+  mail:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3220:3220"
+    environment:
+      OWN_MAILBOX_ONLY: "true"
+      OAUTH: "true"
+      MULTI_TENANT: "false"
+      PUBLIC_URL: ${PUBLIC_URL:?Set the HTTPS origin without /mcp}
+      AUTH_TOKEN: ${AUTH_TOKEN:?Set a unique server secret}
+      TOKEN_SECRET_FILE: /keys/oauth
+      SECRETS_ENCRYPTION: local
+      SECRETS_KEY_FILE: /keys/mail
+      ACCOUNTS_FILE: /data/accounts.json
+      AUDIT_LOG: /data/audit.jsonl
+    volumes:
+      - ${MAIL_DATA_DIR:?Set a private absolute data path}:/data
+      - ${MAIL_KEY_DIR:?Set a separate private key path}:/keys:ro
