@@ -1,0 +1,72 @@
+name: SAAT release routing
+on:
+  pull_request_target:
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+
+# Validate metadata only. Never check out or execute the PR branch.
+permissions:
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: saat-release-route-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check ticket and release routes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          environments = {'dev', 'stage', 'beta', 'main'}
+
+          def release(ref):
+              return bool(re.fullmatch(r'release/[^/\s]+', ref))
+
+          def allowed(pr):
+              source = pr['head']['ref']
+              target = pr['base']['ref']
+              same = (pr['head']['repo'] or {}).get('id') == pr['base']['repo']['id']
+              if target in environments:
+                  return same and release(source)
+              if not release(target):
+                  return False
+              if source in environments or source.startswith('release/'):
+                  return same and source != target and (source in environments or release(source))
+              if pr['user']['type'] == 'Bot':
+                  return True
+              return bool(re.fullmatch(r'(bugfix|refactor)/\S+|(feature|task|improvement)/[A-Z][A-Z0-9]*-0*[1-9][0-9]*(?:-\S+)?', source))
+
+          with open(os.environ['GITHUB_EVENT_PATH']) as stream:
+              event = json.load(stream)
+          repo = 'repos/' + os.environ['GITHUB_REPOSITORY']
+          sha = event['pull_request']['head']['sha']
+          if not re.fullmatch('[0-9a-f]{40}', sha):
+              raise ValueError('Invalid pull request commit')
+
+          def report(state, description):
+              url = os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID']
+              subprocess.run(['gh', 'api', '--silent', '--method', 'POST', repo + '/statuses/' + sha,
+                              '-f', 'context=SAAT / branch policy', '-f', 'state=' + state,
+                              '-f', 'description=' + description, '-f', 'target_url=' + url], check=True)
+
+          report('pending', 'Checking release routing')
+          # Commit statuses are shared by every open PR with the same head.
+          pulls = json.loads(subprocess.check_output(['gh', 'api', '--paginate', '--slurp',
+                                                      repo + '/pulls?state=open&per_page=100']))
+          related = [pr for page in pulls for pr in page if pr['head']['sha'] == sha]
+          invalid = [pr['number'] for pr in related if not allowed(pr)]
+          if invalid or not related:
+              report('failure', 'Ticket work must target release/*. Only same-repository releases may target dev, stage, beta or main.')
+              raise SystemExit('Check branch names, ticket IDs and destinations for PRs on this commit: ' + str(invalid))
+          report('success', 'Release routing passed')
+          PY
