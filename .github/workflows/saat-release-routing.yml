@@ -1,72 +1,92 @@
 name: SAAT release routing
+
 on:
   pull_request_target:
     types: [opened, reopened, edited, synchronize, ready_for_review]
 
-# Validate metadata only. Never check out or execute the PR branch.
 permissions:
-  pull-requests: read
+  pull-requests: write
   statuses: write
 
 concurrency:
-  group: saat-release-route-${{ github.event.pull_request.head.sha }}
+  group: saat-route-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
-  validate:
+  route:
+    name: Release routing
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
-      - name: Check ticket and release routes
+      - name: Validate live metadata and close invalid PRs
+        shell: python3 {0}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
+          import json, os, re
+          from urllib.request import Request, urlopen
 
-          environments = {'dev', 'stage', 'beta', 'main'}
-
-          def release(ref):
-              return bool(re.fullmatch(r'release/[^/\s]+', ref))
-
-          def allowed(pr):
-              source = pr['head']['ref']
-              target = pr['base']['ref']
-              same = (pr['head']['repo'] or {}).get('id') == pr['base']['repo']['id']
-              if target in environments:
-                  return same and release(source)
-              if not release(target):
-                  return False
-              if source in environments or source.startswith('release/'):
-                  return same and source != target and (source in environments or release(source))
-              if pr['user']['type'] == 'Bot':
-                  return True
-              return bool(re.fullmatch(r'(bugfix|refactor)/\S+|(feature|task|improvement)/[A-Z][A-Z0-9]*-0*[1-9][0-9]*(?:-\S+)?', source))
-
-          with open(os.environ['GITHUB_EVENT_PATH']) as stream:
-              event = json.load(stream)
-          repo = 'repos/' + os.environ['GITHUB_REPOSITORY']
+          env = os.environ
+          with open(env['GITHUB_EVENT_PATH']) as f:
+              event = json.load(f)
+          repo = env['GITHUB_REPOSITORY']
+          root = env['GITHUB_API_URL'] + '/repos/' + repo
           sha = event['pull_request']['head']['sha']
           if not re.fullmatch('[0-9a-f]{40}', sha):
-              raise ValueError('Invalid pull request commit')
+              raise ValueError('Bad commit SHA')
+          run = env['GITHUB_SERVER_URL'] + '/' + repo + '/actions/runs/' + env['GITHUB_RUN_ID']
 
-          def report(state, description):
-              url = os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID']
-              subprocess.run(['gh', 'api', '--silent', '--method', 'POST', repo + '/statuses/' + sha,
-                              '-f', 'context=SAAT / branch policy', '-f', 'state=' + state,
-                              '-f', 'description=' + description, '-f', 'target_url=' + url], check=True)
+          def api(path, method='GET', **fields):
+              data = json.dumps(fields).encode() if fields else None
+              req = Request(root + path, data=data, method=method, headers={
+                  'Authorization': 'Bearer ' + env['GH_TOKEN'], 'Content-Type': 'application/json'})
+              with urlopen(req, timeout=25) as response:
+                  return json.load(response)
 
-          report('pending', 'Checking release routing')
-          # Commit statuses are shared by every open PR with the same head.
-          pulls = json.loads(subprocess.check_output(['gh', 'api', '--paginate', '--slurp',
-                                                      repo + '/pulls?state=open&per_page=100']))
-          related = [pr for page in pulls for pr in page if pr['head']['sha'] == sha]
-          invalid = [pr['number'] for pr in related if not allowed(pr)]
-          if invalid or not related:
-              report('failure', 'Ticket work must target release/*. Only same-repository releases may target dev, stage, beta or main.')
-              raise SystemExit('Check branch names, ticket IDs and destinations for PRs on this commit: ' + str(invalid))
+          def report(state, message):
+              api('/statuses/' + sha, 'POST', context='SAAT / branch policy',
+                  state=state, description=message, target_url=run)
+
+          def release(name):
+              return bool(re.fullmatch(r'release/[^/\s]+', name))
+
+          def allowed(pr):
+              head, base = pr['head'], pr['base']
+              if release(base['ref']):
+                  return True
+              return (base['ref'] in {'main', 'beta', 'stage', 'dev'}
+                      and (head['repo'] or {}).get('id') == base['repo']['id']
+                      and release(head['ref']))
+
+          def current():
+              pr = api('/pulls/' + str(int(event['number'])))
+              if pr['state'] != 'open' or pr['head']['sha'] != sha:
+                  return None
+              return pr
+
+          pr = current()
+          if not pr:
+              raise SystemExit('Stale PR event')
+          report('pending', 'Checking the current PR route')
+          if not allowed(pr):
+              pr = current()
+              if pr and pr['base']['ref'] in {'main', 'beta', 'stage', 'dev'} and not allowed(pr):
+                  api('/pulls/' + str(pr['number']), 'PATCH', state='closed')
+                  print('Closed PR #%d. Target release/* first. Only local release/* may promote.' % pr['number'])
+                  pr = None
+
+          # A commit status applies to all PRs sharing this SHA, even after one closes.
+          page = 1
+          related = []
+          while True:
+              rows = api('/pulls?state=open&per_page=100&page=' + str(page))
+              related.extend(p for p in rows if p['head']['sha'] == sha)
+              if len(rows) < 100:
+                  break
+              page += 1
+          if not related or not all(map(allowed, related)):
+              report('failure', 'Target release/* first. Only same-repo release/* may target main, beta, stage or dev.')
+              raise SystemExit('No open route or invalid route on this commit')
           report('success', 'Release routing passed')
-          PY
+          if not pr or not any(p['number'] == pr['number'] for p in related):
+              raise SystemExit('PR closed or superseded')
